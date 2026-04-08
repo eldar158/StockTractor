@@ -13,6 +13,7 @@ const autocompleteEl = document.getElementById("symbolAutocomplete");
 const grid = document.getElementById("grid");
 const template = document.getElementById("cardTemplate");
 const themeToggle = document.getElementById("themeToggle");
+const chartModeToggle = document.getElementById("chartModeToggle");
 const cardState = new Map();
 let debounceId = null;
 let autocompleteDebounceId = null;
@@ -22,10 +23,8 @@ let autocompleteOptions = [];
 let activeAutocompleteIndex = -1;
 const SYMBOLS_COOKIE_NAME = "stockSymbols";
 const SYMBOLS_COOKIE_DAYS = 365;
-const CHART_MODES = [
-  { key: "candle", label: "Candle" },
-  { key: "graph", label: "Graph" }
-];
+const CHART_MODE_STORAGE_KEY = "stockChartMode";
+let activeChartMode = "candle";
 
 function getThemeColor(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
@@ -35,13 +34,37 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("stockTheme", theme);
   const dark = theme === "dark";
-  themeToggle.textContent = dark ? "🔆" : "🌙";
+  themeToggle.innerHTML = dark
+    ? "🔆"
+    : '<i class="fa-solid fa-moon" aria-hidden="true"></i>';
   themeToggle.title = dark ? "Switch to light mode" : "Switch to dark mode";
 }
 
 function toggleTheme() {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   cardState.forEach((state, symbol) => refreshCard(symbol, state.activeRange));
+}
+
+function applyChartMode(mode) {
+  activeChartMode = mode === "graph" ? "graph" : "candle";
+  localStorage.setItem(CHART_MODE_STORAGE_KEY, activeChartMode);
+  const isGraph = activeChartMode === "graph";
+  chartModeToggle.innerHTML = isGraph
+    ? '<i class="fa-solid fa-chart-column" aria-hidden="true"></i>'
+    : '<i class="fa-solid fa-chart-line" aria-hidden="true"></i>';
+  chartModeToggle.title = isGraph ? "Switch to candlestick mode" : "Switch to graph mode";
+  chartModeToggle.setAttribute("aria-label", chartModeToggle.title);
+}
+
+function toggleChartMode() {
+  applyChartMode(activeChartMode === "candle" ? "graph" : "candle");
+  cardState.forEach((state, symbol) => {
+    if (state.chartData?.candles?.length) {
+      drawChart(state.cardEl.querySelector(".chart"), state.chartData.candles, activeChartMode);
+    } else {
+      refreshCard(symbol, state.activeRange || "1d");
+    }
+  });
 }
 
 function parseSymbols(raw) {
@@ -379,10 +402,6 @@ function setActiveRange(cardEl, rangeKey) {
   cardEl.querySelectorAll(".range-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.range === rangeKey));
 }
 
-function setActiveChartMode(cardEl, mode) {
-  cardEl.querySelectorAll(".chart-mode-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
-}
-
 function setSymbolTitle(cardEl, symbol, notFound) {
   cardEl.querySelector(".symbol").innerHTML = notFound
     ? `${symbol} - <span class="symbol-not-found">cannot be found</span>`
@@ -443,11 +462,9 @@ async function refreshCard(symbol, rangeKey) {
     const data = await fetchChartData(symbol, rangeKey);
     priceEl.textContent = formatPrice(data.currentPrice, data.currency);
     setStatus(statusEl, `${data.delta >= 0 ? "+" : ""}${data.delta.toFixed(2)} (${data.deltaPct.toFixed(2)}%)`, data.delta >= 0 ? "pos" : "neg");
-    const mode = state.chartMode || "candle";
-    drawChart(canvas, data.candles, mode);
+    drawChart(canvas, data.candles, activeChartMode);
     state.chartData = { candles: data.candles, currency: data.currency };
     state.activeRange = rangeKey;
-    setActiveChartMode(cardEl, mode);
   } catch (err) {
     priceEl.textContent = "--";
     setStatus(statusEl, `Could not load data: ${err.message}`, "neg");
@@ -456,18 +473,6 @@ async function refreshCard(symbol, rangeKey) {
     tvLink.classList.add("disabled");
     tvLink.tabIndex = -1;
     state.chartData = null;
-  }
-}
-
-function setChartMode(symbol, mode) {
-  const state = cardState.get(symbol);
-  if (!state || state.chartMode === mode) return;
-  state.chartMode = mode;
-  setActiveChartMode(state.cardEl, mode);
-  if (state.chartData?.candles?.length) {
-    drawChart(state.cardEl.querySelector(".chart"), state.chartData.candles, mode);
-  } else {
-    refreshCard(symbol, state.activeRange || "1d");
   }
 }
 
@@ -485,20 +490,6 @@ function createRangeButtons(symbol, cardEl) {
   });
 }
 
-function createChartModeButtons(symbol, cardEl) {
-  const wrapper = cardEl.querySelector(".chart-modes");
-  wrapper.textContent = "";
-  CHART_MODES.forEach((chartMode) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "chart-mode-btn";
-    btn.dataset.mode = chartMode.key;
-    btn.textContent = chartMode.label;
-    btn.addEventListener("click", () => setChartMode(symbol, chartMode.key));
-    wrapper.appendChild(btn);
-  });
-}
-
 function createCard(symbol) {
   const fragment = template.content.cloneNode(true);
   const cardEl = fragment.querySelector(".card");
@@ -510,8 +501,6 @@ function createCard(symbol) {
   tooltip.hidden = true;
   cardEl.appendChild(tooltip);
   createRangeButtons(symbol, cardEl);
-  createChartModeButtons(symbol, cardEl);
-  setActiveChartMode(cardEl, "candle");
   setupChartHover(symbol, cardEl);
   return cardEl;
 }
@@ -536,7 +525,7 @@ function renderCards(symbols) {
   }
   grid.querySelector(".hint")?.remove();
   symbols.forEach((symbol) => {
-    if (!cardState.has(symbol)) cardState.set(symbol, { cardEl: createCard(symbol), activeRange: "1d", chartData: null, chartMode: "candle" });
+    if (!cardState.has(symbol)) cardState.set(symbol, { cardEl: createCard(symbol), activeRange: "1d", chartData: null });
     grid.appendChild(cardState.get(symbol).cardEl);
   });
 }
@@ -568,9 +557,11 @@ document.addEventListener("click", (event) => {
   hideAutocomplete();
 });
 themeToggle.addEventListener("click", toggleTheme);
+chartModeToggle.addEventListener("click", toggleChartMode);
 
 (function init() {
   applyTheme(localStorage.getItem("stockTheme") === "dark" ? "dark" : "light");
+  applyChartMode(localStorage.getItem(CHART_MODE_STORAGE_KEY) || "candle");
   const symbols = setInitialSymbols();
   lastParsedSymbols = symbols;
   renderCards(symbols);

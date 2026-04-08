@@ -4,13 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>stockTractor</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" referrerpolicy="no-referrer">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <main class="app">
     <header class="topbar">
-      <h1 class="app-title">stockTractor</h1>
-      <button id="themeToggle" class="theme-toggle" type="button" aria-label="Toggle theme"></button>
+      <h1 class="app-title">
+        <img class="app-title-logo" src="stockTracktor_logo.png" alt="stockTracktor logo">
+      </h1>
+      <div class="topbar-controls">
+        <button id="chartModeToggle" class="chart-mode-toggle" type="button" aria-label="Toggle chart mode"></button>
+        <button id="themeToggle" class="theme-toggle" type="button" aria-label="Toggle theme"></button>
+      </div>
       <label class="input-label" for="symbolsInput">Symbols (comma-separated)</label>
       <div class="symbols-input-wrap">
         <input
@@ -37,12 +43,11 @@
       </div>
 
       <div class="ranges" role="group" aria-label="Chart range"></div>
-      <div class="chart-modes" role="group" aria-label="Chart type"></div>
-
       <canvas class="chart" width="560" height="220"></canvas>
       <p class="status"></p>
-
-      <a class="tradingview-link" target="_blank" rel="noopener noreferrer">Open in TradingView</a>
+      <div class="card-actions">
+        <a class="tradingview-link" target="_blank" rel="noopener noreferrer">Open in TradingView</a>
+      </div>
     </article>
   </template>
 
