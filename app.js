@@ -20,6 +20,12 @@ let lastParsedSymbols = [];
 let autocompleteAbortController = null;
 let autocompleteOptions = [];
 let activeAutocompleteIndex = -1;
+const SYMBOLS_COOKIE_NAME = "stockSymbols";
+const SYMBOLS_COOKIE_DAYS = 365;
+const CHART_MODES = [
+  { key: "candle", label: "Candle" },
+  { key: "graph", label: "Graph" }
+];
 
 function getThemeColor(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
@@ -45,6 +51,23 @@ function parseSymbols(raw) {
     if (symbol && /^[A-Z0-9.\-^=]{1,15}$/.test(symbol)) set.add(symbol);
   }
   return [...set];
+}
+
+function getCookie(name) {
+  const parts = document.cookie ? document.cookie.split("; ") : [];
+  for (const part of parts) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx);
+    if (key !== name) continue;
+    return decodeURIComponent(part.slice(eqIdx + 1));
+  }
+  return "";
+}
+
+function setCookie(name, value, days) {
+  const expires = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toUTCString();
+  document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
 }
 
 function getCurrentTokenState() {
@@ -170,11 +193,20 @@ function handleAutocompleteKeydown(event) {
 
 function setInitialSymbols() {
   const fromHash = decodeURIComponent((location.hash || "").replace(/^#/, ""));
-  const symbols = parseSymbols(fromHash);
-  if (symbols.length) {
-    symbolsInput.value = symbols.join(", ");
-    return symbols;
+  const fromCookie = getCookie(SYMBOLS_COOKIE_NAME);
+
+  const hashSymbols = parseSymbols(fromHash);
+  if (hashSymbols.length) {
+    symbolsInput.value = hashSymbols.join(", ");
+    return hashSymbols;
   }
+
+  const cookieSymbols = parseSymbols(fromCookie);
+  if (cookieSymbols.length) {
+    symbolsInput.value = cookieSymbols.join(", ");
+    return cookieSymbols;
+  }
+
   symbolsInput.value = "AAPL, MSFT, GOOGL";
   return parseSymbols(symbolsInput.value);
 }
@@ -248,11 +280,21 @@ function formatTime(ts, spanSeconds) {
     : dt.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function drawChart(canvas, candles) {
-  const ctx = canvas.getContext("2d");
+function getChartLayout(canvas) {
   const dpr = window.devicePixelRatio || 1;
   const width = canvas.clientWidth || 560;
   const height = Math.round(width * 0.4);
+  const padX = 8, padY = 12, axisLabelWidth = 52, xAxisHeight = 22;
+  const innerW = width - padX * 2 - axisLabelWidth;
+  const innerH = height - padY * 2 - xAxisHeight;
+  const right = padX + innerW;
+  const bottom = padY + innerH;
+  return { dpr, width, height, padX, padY, innerW, innerH, right, bottom };
+}
+
+function drawChart(canvas, candles, mode = "candle") {
+  const ctx = canvas.getContext("2d");
+  const { dpr, width, height, padX, padY, innerW, innerH, right, bottom } = getChartLayout(canvas);
   canvas.width = Math.floor(width * dpr);
   canvas.height = Math.floor(height * dpr);
   canvas.style.height = `${height}px`;
@@ -260,16 +302,10 @@ function drawChart(canvas, candles) {
   ctx.clearRect(0, 0, width, height);
   if (!candles.length) return;
 
-  const padX = 8, padY = 12, axisLabelWidth = 52, xAxisHeight = 22;
-  const innerW = width - padX * 2 - axisLabelWidth;
-  const innerH = height - padY * 2 - xAxisHeight;
-  const right = padX + innerW;
-  const bottom = padY + innerH;
   const min = Math.min(...candles.map((c) => c.l));
   const max = Math.max(...candles.map((c) => c.h));
   const span = max - min || 1;
   const stepX = innerW / Math.max(candles.length, 1);
-  const bodyW = Math.max(2, Math.min(10, stepX * 0.65));
   const gridColor = getThemeColor("--chart-grid", "rgba(100,116,139,0.28)");
   const chartBg = getThemeColor("--chart-bg", "#f4f6fb");
   const muted = getThemeColor("--muted", "#64748b");
@@ -290,21 +326,35 @@ function drawChart(canvas, candles) {
     ctx.fillText(formatAxis(val), right + 6, y + 3);
   }
 
-  candles.forEach((c, i) => {
-    const x = padX + i * stepX + stepX * 0.5;
-    const y = (v) => padY + (1 - (v - min) / span) * innerH;
-    const up = c.c >= c.o;
-    const color = up ? "#22c55e" : "#ef4444";
-    ctx.strokeStyle = color;
+  const y = (v) => padY + (1 - (v - min) / span) * innerH;
+  if (mode === "graph") {
+    const lineColor = getThemeColor("--accent", "#b7791f");
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(x, y(c.h));
-    ctx.lineTo(x, y(c.l));
+    candles.forEach((c, i) => {
+      const x = padX + i * stepX + stepX * 0.5;
+      if (i === 0) ctx.moveTo(x, y(c.c));
+      else ctx.lineTo(x, y(c.c));
+    });
     ctx.stroke();
-    const top = Math.min(y(c.o), y(c.c));
-    const h = Math.max(1, Math.abs(y(c.c) - y(c.o)));
-    ctx.fillStyle = color;
-    ctx.fillRect(x - bodyW / 2, top, bodyW, h);
-  });
+  } else {
+    const bodyW = Math.max(2, Math.min(10, stepX * 0.65));
+    candles.forEach((c, i) => {
+      const x = padX + i * stepX + stepX * 0.5;
+      const up = c.c >= c.o;
+      const color = up ? "#22c55e" : "#ef4444";
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x, y(c.h));
+      ctx.lineTo(x, y(c.l));
+      ctx.stroke();
+      const top = Math.min(y(c.o), y(c.c));
+      const h = Math.max(1, Math.abs(y(c.c) - y(c.o)));
+      ctx.fillStyle = color;
+      ctx.fillRect(x - bodyW / 2, top, bodyW, h);
+    });
+  }
 
   const start = candles[0].t;
   const end = candles[candles.length - 1].t;
@@ -327,6 +377,10 @@ function setStatus(el, text, kind = "") {
 
 function setActiveRange(cardEl, rangeKey) {
   cardEl.querySelectorAll(".range-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.range === rangeKey));
+}
+
+function setActiveChartMode(cardEl, mode) {
+  cardEl.querySelectorAll(".chart-mode-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
 }
 
 function setSymbolTitle(cardEl, symbol, notFound) {
@@ -389,9 +443,11 @@ async function refreshCard(symbol, rangeKey) {
     const data = await fetchChartData(symbol, rangeKey);
     priceEl.textContent = formatPrice(data.currentPrice, data.currency);
     setStatus(statusEl, `${data.delta >= 0 ? "+" : ""}${data.delta.toFixed(2)} (${data.deltaPct.toFixed(2)}%)`, data.delta >= 0 ? "pos" : "neg");
-    drawChart(canvas, data.candles);
+    const mode = state.chartMode || "candle";
+    drawChart(canvas, data.candles, mode);
     state.chartData = { candles: data.candles, currency: data.currency };
     state.activeRange = rangeKey;
+    setActiveChartMode(cardEl, mode);
   } catch (err) {
     priceEl.textContent = "--";
     setStatus(statusEl, `Could not load data: ${err.message}`, "neg");
@@ -400,6 +456,18 @@ async function refreshCard(symbol, rangeKey) {
     tvLink.classList.add("disabled");
     tvLink.tabIndex = -1;
     state.chartData = null;
+  }
+}
+
+function setChartMode(symbol, mode) {
+  const state = cardState.get(symbol);
+  if (!state || state.chartMode === mode) return;
+  state.chartMode = mode;
+  setActiveChartMode(state.cardEl, mode);
+  if (state.chartData?.candles?.length) {
+    drawChart(state.cardEl.querySelector(".chart"), state.chartData.candles, mode);
+  } else {
+    refreshCard(symbol, state.activeRange || "1d");
   }
 }
 
@@ -417,6 +485,20 @@ function createRangeButtons(symbol, cardEl) {
   });
 }
 
+function createChartModeButtons(symbol, cardEl) {
+  const wrapper = cardEl.querySelector(".chart-modes");
+  wrapper.textContent = "";
+  CHART_MODES.forEach((chartMode) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chart-mode-btn";
+    btn.dataset.mode = chartMode.key;
+    btn.textContent = chartMode.label;
+    btn.addEventListener("click", () => setChartMode(symbol, chartMode.key));
+    wrapper.appendChild(btn);
+  });
+}
+
 function createCard(symbol) {
   const fragment = template.content.cloneNode(true);
   const cardEl = fragment.querySelector(".card");
@@ -428,6 +510,8 @@ function createCard(symbol) {
   tooltip.hidden = true;
   cardEl.appendChild(tooltip);
   createRangeButtons(symbol, cardEl);
+  createChartModeButtons(symbol, cardEl);
+  setActiveChartMode(cardEl, "candle");
   setupChartHover(symbol, cardEl);
   return cardEl;
 }
@@ -452,7 +536,7 @@ function renderCards(symbols) {
   }
   grid.querySelector(".hint")?.remove();
   symbols.forEach((symbol) => {
-    if (!cardState.has(symbol)) cardState.set(symbol, { cardEl: createCard(symbol), activeRange: "1d", chartData: null });
+    if (!cardState.has(symbol)) cardState.set(symbol, { cardEl: createCard(symbol), activeRange: "1d", chartData: null, chartMode: "candle" });
     grid.appendChild(cardState.get(symbol).cardEl);
   });
 }
@@ -462,6 +546,7 @@ function updateFromInput() {
   if (JSON.stringify(symbols) === JSON.stringify(lastParsedSymbols)) return;
   lastParsedSymbols = symbols;
   location.hash = encodeURIComponent(symbols.join(","));
+  setCookie(SYMBOLS_COOKIE_NAME, symbols.join(","), SYMBOLS_COOKIE_DAYS);
   renderCards(symbols);
   symbols.forEach((s) => refreshCard(s, "1d"));
 }
