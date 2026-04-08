@@ -16,10 +16,11 @@ const themeToggle = document.getElementById("themeToggle");
 const chartModeToggle = document.getElementById("chartModeToggle");
 const cardState = new Map();
 let lastParsedSymbols = [];
-let autocompleteAbortController = null;
 let autocompleteOptions = [];
 let activeAutocompleteIndex = -1;
 let autocompleteRequestId = 0;
+let autocompleteDebounceId = null;
+let lastAutocompleteRequestedQuery = "";
 const CHART_MODE_STORAGE_KEY = "stockChartMode";
 let activeChartMode = "candle";
 let resizeDebounceId = null;
@@ -29,12 +30,57 @@ const CHART_PAD_Y = 12;
 const CHART_AXIS_LABEL_WIDTH = 52;
 const CHART_X_AXIS_HEIGHT = 28;
 const CHART_X_LABEL_OFFSET = 10;
+const CHART_X_LABEL_INSET = 14;
 const REQUEST_TIMEOUT_MS = 12000;
-const YAHOO_PROXY_PREFIXES = [
-  "",
-  "https://r.jina.ai/http://",
-  "https://api.allorigins.win/raw?url="
-];
+const AUTOCOMPLETE_DEBOUNCE_MS = 1000;
+// Debug toggle: append ?debugNet=1 to URL, easy to remove this whole block later.
+const DEBUG_NET = new URLSearchParams(location.search).get("debugNet") === "1";
+let didLogDebugEnvironment = false;
+
+function logDebugEnvironmentOnce() {
+  if (!DEBUG_NET || didLogDebugEnvironment) return;
+  didLogDebugEnvironment = true;
+  console.groupCollapsed("[stockTracktor][debug] environment");
+  console.log("href:", location.href);
+  console.log("origin:", location.origin);
+  console.log("protocol:", location.protocol);
+  console.log("isSecureContext:", window.isSecureContext);
+  console.log("userAgent:", navigator.userAgent);
+  console.groupEnd();
+}
+
+function logDebugFetchStart(url, fetchOptions) {
+  if (!DEBUG_NET) return null;
+  logDebugEnvironmentOnce();
+  const startedAt = performance.now();
+  console.groupCollapsed("[stockTracktor][debug] fetch start");
+  console.log("url:", url);
+  console.log("method:", fetchOptions.method || "GET");
+  console.log("mode:", fetchOptions.mode || "cors(default)");
+  console.log("credentials:", fetchOptions.credentials || "same-origin(default)");
+  console.log("cache:", fetchOptions.cache || "default");
+  console.groupEnd();
+  return startedAt;
+}
+
+function logDebugFetchResult(url, startedAt, result) {
+  if (!DEBUG_NET) return;
+  const elapsedMs = startedAt == null ? null : Math.round(performance.now() - startedAt);
+  console.groupCollapsed("[stockTracktor][debug] fetch result");
+  console.log("url:", url);
+  if (elapsedMs != null) console.log("elapsedMs:", elapsedMs);
+  if (result instanceof Response) {
+    console.log("status:", result.status);
+    console.log("ok:", result.ok);
+    console.log("type:", result.type);
+    console.log("redirected:", result.redirected);
+    console.log("finalUrl:", result.url);
+  } else {
+    console.log("errorName:", result?.name || "UnknownError");
+    console.log("errorMessage:", result?.message || String(result));
+  }
+  console.groupEnd();
+}
 
 function withTimeout(ms = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -45,12 +91,6 @@ function withTimeout(ms = REQUEST_TIMEOUT_MS) {
       clearTimeout(timeoutId);
     }
   };
-}
-
-function buildProxyUrl(url, proxyPrefix) {
-  if (!proxyPrefix) return url;
-  if (proxyPrefix.endsWith("url=")) return `${proxyPrefix}${encodeURIComponent(url)}`;
-  return `${proxyPrefix}${url.replace(/^https?:\/\//i, "")}`;
 }
 
 function mergeAbortSignals(signalA, signalB) {
@@ -70,26 +110,21 @@ function mergeAbortSignals(signalA, signalB) {
   return controller.signal;
 }
 
-async function fetchJsonWithProxyFallback(url, options = {}) {
+async function fetchJson(url, options = {}) {
   const timeout = withTimeout();
-  const proxyOptions = { ...options, signal: mergeAbortSignals(options.signal, timeout.signal) };
-  let lastError = null;
+  const fetchOptions = { ...options, signal: mergeAbortSignals(options.signal, timeout.signal) };
+  const debugStartedAt = logDebugFetchStart(url, fetchOptions);
   try {
-    for (const proxyPrefix of YAHOO_PROXY_PREFIXES) {
-      const requestUrl = buildProxyUrl(url, proxyPrefix);
-      try {
-        const res = await fetch(requestUrl, proxyOptions);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-      } catch (err) {
-        if (err?.name === "AbortError") throw err;
-        lastError = err;
-      }
-    }
+    const res = await fetch(url, fetchOptions);
+    logDebugFetchResult(url, debugStartedAt, res);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    logDebugFetchResult(url, debugStartedAt, err);
+    throw err;
   } finally {
     timeout.clear();
   }
-  throw lastError || new Error("Failed to fetch");
 }
 
 function getThemeColor(name, fallback) {
@@ -218,115 +253,35 @@ function normalizeSearchText(value) {
   return String(value || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
-function buildAutocompleteQueries(query) {
-  const trimmed = query.trim();
-  const upper = trimmed.toUpperCase();
-  const compact = upper.replace(/\s+/g, "");
-  const withSplitDigits = upper.replace(/([A-Z]+)(\d+)/g, "$1 $2");
-  const ampersandVariant = withSplitDigits.replace(/\bSNP\b/g, "S&P").replace(/\bSP\b/g, "S&P");
-  const alphaNumSpaced = upper.replace(/[^A-Z0-9]+/g, " ").trim();
-  const words = alphaNumSpaced ? alphaNumSpaced.split(/\s+/).filter(Boolean) : [];
-  const trailingNumber = words.length && /^\d+$/.test(words[words.length - 1]) ? words[words.length - 1] : "";
-  const baseWords = trailingNumber ? words.slice(0, -1) : words;
-  const acronym = baseWords.map((w) => w[0]).join("");
-  const acronymWithNumber = trailingNumber && acronym ? `${acronym}${trailingNumber}` : "";
-  const acronymSpaced = trailingNumber && acronym ? `${acronym} ${trailingNumber}` : "";
-  const wordsWithDashNumber = trailingNumber && baseWords.length ? `${baseWords.join(" ")}-${trailingNumber}` : "";
-  const joinedWordsWithNumber = trailingNumber && baseWords.length ? `${baseWords.join("")}${trailingNumber}` : "";
-
-  const queries = [
-    trimmed,
-    withSplitDigits,
-    ampersandVariant,
-    compact,
-    alphaNumSpaced,
-    wordsWithDashNumber,
-    joinedWordsWithNumber,
-    acronymWithNumber,
-    acronymSpaced
-  ];
-  return [...new Set(queries.filter(Boolean))].slice(0, 10);
-}
-
-async function fetchYahooQuotes(query) {
-  const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=16&newsCount=0`;
-  const json = await fetchJsonWithProxyFallback(url, { signal: autocompleteAbortController.signal });
+async function fetchAutocompleteOptions(query) {
+  const json = await fetchJson(`/api/search?q=${encodeURIComponent(query)}&limit=8`);
   return Array.isArray(json?.quotes) ? json.quotes : [];
 }
 
-function isOptionContractSymbol(symbol) {
-  // OCC option symbol pattern, e.g. RKLB260402C00072000
-  return /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(String(symbol || "").toUpperCase());
-}
-
-async function fetchAutocompleteOptions(query) {
-  if (autocompleteAbortController) autocompleteAbortController.abort();
-  autocompleteAbortController = new AbortController();
-  const normalizedQuery = query.trim().toUpperCase();
-  const normalizedCompactQuery = normalizeSearchText(query);
-  const queries = buildAutocompleteQueries(query);
-  const bySymbol = new Map();
-
-  for (const q of queries) {
-    const quotes = await fetchYahooQuotes(q);
-    quotes
-      .filter((item) => {
-        const symbol = typeof item.symbol === "string" ? item.symbol.trim() : "";
-        return Boolean(symbol);
-      })
-      .forEach((item) => {
-        const symbol = item.symbol.trim();
-        if (!bySymbol.has(symbol)) {
-          bySymbol.set(symbol, { symbol, name: item.shortname || item.longname || "" });
-        }
-      });
-    if (bySymbol.size >= 16) break;
-  }
-
-  const options = [...bySymbol.values()];
-
-  if (!normalizedQuery) return options.slice(0, 8);
-
-  const scored = options
-    .map((option) => {
-      const symbol = option.symbol.toUpperCase();
-      const name = option.name.toUpperCase();
-      const symbolCompact = normalizeSearchText(option.symbol);
-      const nameCompact = normalizeSearchText(option.name);
-      let score = 0;
-      if (symbol.startsWith(normalizedQuery)) score += 4;
-      else if (symbol.includes(normalizedQuery)) score += 2;
-      if (name.startsWith(normalizedQuery)) score += 3;
-      else if (name.includes(normalizedQuery)) score += 1;
-      if (normalizedCompactQuery && symbolCompact.includes(normalizedCompactQuery)) score += 2;
-      if (normalizedCompactQuery && nameCompact.includes(normalizedCompactQuery)) score += 3;
-      return { option, score };
-    })
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score || a.option.symbol.localeCompare(b.option.symbol))
-    .slice(0, 8)
-    .map((entry) => entry.option);
-
-  return scored.length ? scored : options.slice(0, 8);
-}
-
 function scheduleAutocompleteUpdate() {
-  const requestId = ++autocompleteRequestId;
   const { query } = getCurrentTokenState();
+  clearTimeout(autocompleteDebounceId);
   if (!query || query.length < 1) {
+    lastAutocompleteRequestedQuery = "";
     hideAutocomplete();
     return;
   }
-  fetchAutocompleteOptions(query)
-    .then((options) => {
-      if (requestId !== autocompleteRequestId) return;
-      renderAutocomplete(options);
-    })
-    .catch((err) => {
-      if (requestId !== autocompleteRequestId) return;
-      if (err?.name === "AbortError") return;
-      hideAutocomplete();
-    });
+  const normalizedQuery = query.trim().toUpperCase();
+  if (!normalizedQuery || normalizedQuery === lastAutocompleteRequestedQuery) return;
+  const requestId = ++autocompleteRequestId;
+  autocompleteDebounceId = setTimeout(() => {
+    fetchAutocompleteOptions(query)
+      .then((options) => {
+        if (requestId !== autocompleteRequestId) return;
+        lastAutocompleteRequestedQuery = normalizedQuery;
+        renderAutocomplete(options);
+      })
+      .catch((err) => {
+        if (requestId !== autocompleteRequestId) return;
+        if (err?.name === "AbortError") return;
+        hideAutocomplete();
+      });
+  }, AUTOCOMPLETE_DEBOUNCE_MS);
 }
 
 function handleAutocompleteKeydown(event) {
@@ -366,12 +321,12 @@ function getRangeConfig(key) {
 
 function chartUrl(symbol, rangeKey) {
   const cfg = getRangeConfig(rangeKey);
-  return `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${cfg.range}&interval=${cfg.interval}`;
+  return `/api/chart?symbol=${encodeURIComponent(symbol)}&range=${encodeURIComponent(cfg.range)}&interval=${encodeURIComponent(cfg.interval)}&rangeKey=${encodeURIComponent(rangeKey)}`;
 }
 
 async function fetchChartData(symbol, rangeKey) {
   const cfg = getRangeConfig(rangeKey);
-  const json = await fetchJsonWithProxyFallback(chartUrl(symbol, rangeKey));
+  const json = await fetchJson(chartUrl(symbol, rangeKey));
   const result = json?.chart?.result?.[0];
   if (!result || json?.chart?.error) throw new Error("No result");
 
@@ -511,12 +466,28 @@ function drawChart(canvas, candles, mode = "candle") {
   const spanSeconds = Math.max(1, end - start);
   ctx.font = "10px Segoe UI, sans-serif";
   ctx.fillStyle = muted;
-  ctx.textAlign = "center";
   ctx.textBaseline = "top";
   for (let i = 0; i < 3; i += 1) {
     const ratio = i / 2;
     const x = padX + ratio * innerW;
-    ctx.fillText(formatTime(Math.round(start + ratio * spanSeconds), spanSeconds), x, bottom + CHART_X_LABEL_OFFSET);
+    if (i === 0) {
+      ctx.textAlign = "left";
+      ctx.fillText(
+        formatTime(Math.round(start + ratio * spanSeconds), spanSeconds),
+        x + CHART_X_LABEL_INSET,
+        bottom + CHART_X_LABEL_OFFSET
+      );
+    } else if (i === 2) {
+      ctx.textAlign = "right";
+      ctx.fillText(
+        formatTime(Math.round(start + ratio * spanSeconds), spanSeconds),
+        x - CHART_X_LABEL_INSET,
+        bottom + CHART_X_LABEL_OFFSET
+      );
+    } else {
+      ctx.textAlign = "center";
+      ctx.fillText(formatTime(Math.round(start + ratio * spanSeconds), spanSeconds), x, bottom + CHART_X_LABEL_OFFSET);
+    }
   }
 }
 
@@ -680,6 +651,10 @@ function updateFromInput() {
 }
 
 symbolsInput.addEventListener("input", scheduleAutocompleteUpdate);
+symbolsInput.addEventListener("focus", () => {
+  lastAutocompleteRequestedQuery = "";
+  scheduleAutocompleteUpdate();
+});
 symbolsInput.addEventListener("keydown", handleAutocompleteKeydown);
 symbolsInput.addEventListener("blur", () => {
   updateFromInput();
