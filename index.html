@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stock Grid Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <button id="themeToggle" class="theme-toggle" type="button" aria-label="Toggle theme"></button>
+      <label class="input-label" for="symbolsInput">Symbols (comma-separated)</label>
+      <div class="symbols-input-wrap">
+        <input
+          id="symbolsInput"
+          class="symbols-input"
+          type="text"
+          placeholder="AAPL, MSFT, GOOGL"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <ul id="symbolAutocomplete" class="autocomplete-list" hidden></ul>
+      </div>
+      <div class="topbar-spacer" aria-hidden="true"></div>
+    </header>
+
+    <section id="grid" class="grid" aria-live="polite"></section>
+  </main>
+
+  <template id="cardTemplate">
+    <article class="card">
+      <div class="card-header">
+        <h2 class="symbol"></h2>
+        <p class="price"></p>
+      </div>
+
+      <div class="ranges" role="group" aria-label="Chart range"></div>
+
+      <canvas class="chart" width="560" height="220"></canvas>
+      <p class="status"></p>
+
+      <a class="tradingview-link" target="_blank" rel="noopener noreferrer">Open in TradingView</a>
+    </article>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>
