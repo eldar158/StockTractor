@@ -27,3 +27,4 @@ stockTracktor is a lightweight stock dashboard that lets you track multiple symb
 
 - Symbols are normalized to uppercase.
 - If a symbol cannot be loaded, the card shows "cannot be found" state.
+- For GitHub Pages/custom-domain hosting, Yahoo requests use CORS proxy fallbacks automatically because Yahoo endpoints block direct browser CORS.

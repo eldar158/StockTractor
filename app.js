@@ -15,18 +15,82 @@ const template = document.getElementById("cardTemplate");
 const themeToggle = document.getElementById("themeToggle");
 const chartModeToggle = document.getElementById("chartModeToggle");
 const cardState = new Map();
-let debounceId = null;
-let autocompleteDebounceId = null;
 let lastParsedSymbols = [];
 let autocompleteAbortController = null;
 let autocompleteOptions = [];
 let activeAutocompleteIndex = -1;
-const SYMBOLS_COOKIE_NAME = "stockSymbols";
-const SYMBOLS_COOKIE_DAYS = 365;
+let autocompleteRequestId = 0;
 const CHART_MODE_STORAGE_KEY = "stockChartMode";
 let activeChartMode = "candle";
 let resizeDebounceId = null;
 const CHART_ASPECT_RATIO = 11 / 28;
+const CHART_PAD_X = 8;
+const CHART_PAD_Y = 12;
+const CHART_AXIS_LABEL_WIDTH = 52;
+const CHART_X_AXIS_HEIGHT = 28;
+const CHART_X_LABEL_OFFSET = 10;
+const REQUEST_TIMEOUT_MS = 12000;
+const YAHOO_PROXY_PREFIXES = [
+  "",
+  "https://r.jina.ai/http://",
+  "https://api.allorigins.win/raw?url="
+];
+
+function withTimeout(ms = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(new Error("Request timeout")), ms);
+  return {
+    signal: controller.signal,
+    clear() {
+      clearTimeout(timeoutId);
+    }
+  };
+}
+
+function buildProxyUrl(url, proxyPrefix) {
+  if (!proxyPrefix) return url;
+  if (proxyPrefix.endsWith("url=")) return `${proxyPrefix}${encodeURIComponent(url)}`;
+  return `${proxyPrefix}${url.replace(/^https?:\/\//i, "")}`;
+}
+
+function mergeAbortSignals(signalA, signalB) {
+  if (!signalA && !signalB) return undefined;
+  if (!signalA) return signalB;
+  if (!signalB) return signalA;
+  const controller = new AbortController();
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  if (signalA.aborted || signalB.aborted) {
+    abort();
+  } else {
+    signalA.addEventListener("abort", abort, { once: true });
+    signalB.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
+}
+
+async function fetchJsonWithProxyFallback(url, options = {}) {
+  const timeout = withTimeout();
+  const proxyOptions = { ...options, signal: mergeAbortSignals(options.signal, timeout.signal) };
+  let lastError = null;
+  try {
+    for (const proxyPrefix of YAHOO_PROXY_PREFIXES) {
+      const requestUrl = buildProxyUrl(url, proxyPrefix);
+      try {
+        const res = await fetch(requestUrl, proxyOptions);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return await res.json();
+      } catch (err) {
+        if (err?.name === "AbortError") throw err;
+        lastError = err;
+      }
+    }
+  } finally {
+    timeout.clear();
+  }
+  throw lastError || new Error("Failed to fetch");
+}
 
 function getThemeColor(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
@@ -76,23 +140,6 @@ function parseSymbols(raw) {
     if (symbol && /^[A-Z0-9.\-^=]{1,15}$/.test(symbol)) set.add(symbol);
   }
   return [...set];
-}
-
-function getCookie(name) {
-  const parts = document.cookie ? document.cookie.split("; ") : [];
-  for (const part of parts) {
-    const eqIdx = part.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = part.slice(0, eqIdx);
-    if (key !== name) continue;
-    return decodeURIComponent(part.slice(eqIdx + 1));
-  }
-  return "";
-}
-
-function setCookie(name, value, days) {
-  const expires = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toUTCString();
-  document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; path=/; SameSite=Lax`;
 }
 
 function getCurrentTokenState() {
@@ -164,7 +211,7 @@ function applyAutocompleteOption(index) {
   symbolsInput.value = `${beforeToken}${beforeToken && !beforeToken.endsWith(" ") ? " " : ""}${symbolValue}${afterToken.startsWith(",") ? "" : ", "}${afterToken}`.replace(/,\s*,/g, ",");
   symbolsInput.focus();
   hideAutocomplete();
-  scheduleUpdate();
+  updateFromInput();
 }
 
 function normalizeSearchText(value) {
@@ -203,9 +250,7 @@ function buildAutocompleteQueries(query) {
 
 async function fetchYahooQuotes(query) {
   const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=16&newsCount=0`;
-  const res = await fetch(url, { signal: autocompleteAbortController.signal });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = await res.json();
+  const json = await fetchJsonWithProxyFallback(url, { signal: autocompleteAbortController.signal });
   return Array.isArray(json?.quotes) ? json.quotes : [];
 }
 
@@ -266,34 +311,37 @@ async function fetchAutocompleteOptions(query) {
 }
 
 function scheduleAutocompleteUpdate() {
-  clearTimeout(autocompleteDebounceId);
-  autocompleteDebounceId = setTimeout(async () => {
-    const { query } = getCurrentTokenState();
-    if (!query || query.length < 1) {
-      hideAutocomplete();
-      return;
-    }
-    try {
-      const options = await fetchAutocompleteOptions(query);
+  const requestId = ++autocompleteRequestId;
+  const { query } = getCurrentTokenState();
+  if (!query || query.length < 1) {
+    hideAutocomplete();
+    return;
+  }
+  fetchAutocompleteOptions(query)
+    .then((options) => {
+      if (requestId !== autocompleteRequestId) return;
       renderAutocomplete(options);
-    } catch (err) {
+    })
+    .catch((err) => {
+      if (requestId !== autocompleteRequestId) return;
       if (err?.name === "AbortError") return;
       hideAutocomplete();
-    }
-  }, 220);
+    });
 }
 
 function handleAutocompleteKeydown(event) {
-  if (autocompleteEl.hidden || !autocompleteOptions.length) return;
-  if (event.key === "ArrowDown") {
+  if (event.key === "ArrowDown" && !autocompleteEl.hidden && autocompleteOptions.length) {
     event.preventDefault();
     updateActiveAutocompleteOption(activeAutocompleteIndex + 1);
   } else if (event.key === "ArrowUp") {
     event.preventDefault();
     updateActiveAutocompleteOption(activeAutocompleteIndex - 1);
-  } else if (event.key === "Enter" || event.key === "Tab") {
+  } else if ((event.key === "Enter" || event.key === "Tab") && !autocompleteEl.hidden && autocompleteOptions.length) {
     event.preventDefault();
     applyAutocompleteOption(activeAutocompleteIndex);
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    updateFromInput();
   } else if (event.key === "Escape") {
     event.preventDefault();
     hideAutocomplete();
@@ -302,18 +350,10 @@ function handleAutocompleteKeydown(event) {
 
 function setInitialSymbols() {
   const fromHash = decodeURIComponent((location.hash || "").replace(/^#/, ""));
-  const fromCookie = getCookie(SYMBOLS_COOKIE_NAME);
-
   const hashSymbols = parseSymbols(fromHash);
   if (hashSymbols.length) {
     symbolsInput.value = hashSymbols.join(", ");
     return hashSymbols;
-  }
-
-  const cookieSymbols = parseSymbols(fromCookie);
-  if (cookieSymbols.length) {
-    symbolsInput.value = cookieSymbols.join(", ");
-    return cookieSymbols;
   }
 
   symbolsInput.value = "AAPL, MSFT, GOOGL";
@@ -331,9 +371,7 @@ function chartUrl(symbol, rangeKey) {
 
 async function fetchChartData(symbol, rangeKey) {
   const cfg = getRangeConfig(rangeKey);
-  const res = await fetch(chartUrl(symbol, rangeKey));
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const json = await res.json();
+  const json = await fetchJsonWithProxyFallback(chartUrl(symbol, rangeKey));
   const result = json?.chart?.result?.[0];
   if (!result || json?.chart?.error) throw new Error("No result");
 
@@ -393,7 +431,10 @@ function getChartLayout(canvas) {
   const dpr = window.devicePixelRatio || 1;
   const width = canvas.clientWidth || 560;
   const height = canvas.clientHeight || Math.round(width * CHART_ASPECT_RATIO);
-  const padX = 8, padY = 12, axisLabelWidth = 52, xAxisHeight = 22;
+  const padX = CHART_PAD_X;
+  const padY = CHART_PAD_Y;
+  const axisLabelWidth = CHART_AXIS_LABEL_WIDTH;
+  const xAxisHeight = CHART_X_AXIS_HEIGHT;
   const innerW = width - padX * 2 - axisLabelWidth;
   const innerH = height - padY * 2 - xAxisHeight;
   const right = padX + innerW;
@@ -471,10 +512,11 @@ function drawChart(canvas, candles, mode = "candle") {
   ctx.font = "10px Segoe UI, sans-serif";
   ctx.fillStyle = muted;
   ctx.textAlign = "center";
+  ctx.textBaseline = "top";
   for (let i = 0; i < 3; i += 1) {
     const ratio = i / 2;
     const x = padX + ratio * innerW;
-    ctx.fillText(formatTime(Math.round(start + ratio * spanSeconds), spanSeconds), x, bottom + 16);
+    ctx.fillText(formatTime(Math.round(start + ratio * spanSeconds), spanSeconds), x, bottom + CHART_X_LABEL_OFFSET);
   }
 }
 
@@ -514,7 +556,10 @@ function setupChartHover(symbol, cardEl) {
     const x = event.clientX - rect.left;
     const width = canvas.clientWidth || 560;
     const height = canvas.clientHeight || Math.round(width * CHART_ASPECT_RATIO);
-    const padX = 8, padY = 12, axisLabelWidth = 52, xAxisHeight = 22;
+    const padX = CHART_PAD_X;
+    const padY = CHART_PAD_Y;
+    const axisLabelWidth = CHART_AXIS_LABEL_WIDTH;
+    const xAxisHeight = CHART_X_AXIS_HEIGHT;
     const innerW = width - padX * 2 - axisLabelWidth;
     const innerH = height - padY * 2 - xAxisHeight;
     const right = padX + innerW;
@@ -630,17 +675,10 @@ function updateFromInput() {
   if (JSON.stringify(symbols) === JSON.stringify(lastParsedSymbols)) return;
   lastParsedSymbols = symbols;
   location.hash = encodeURIComponent(symbols.join(","));
-  setCookie(SYMBOLS_COOKIE_NAME, symbols.join(","), SYMBOLS_COOKIE_DAYS);
   renderCards(symbols);
   symbols.forEach((s) => refreshCard(s, "1d"));
 }
 
-function scheduleUpdate() {
-  clearTimeout(debounceId);
-  debounceId = setTimeout(updateFromInput, 700);
-}
-
-symbolsInput.addEventListener("input", scheduleUpdate);
 symbolsInput.addEventListener("input", scheduleAutocompleteUpdate);
 symbolsInput.addEventListener("keydown", handleAutocompleteKeydown);
 symbolsInput.addEventListener("blur", () => {
