@@ -99,7 +99,7 @@ function getCurrentTokenState() {
   const beforeCursor = value.slice(0, cursor);
   const tokenStart = beforeCursor.lastIndexOf(",") + 1;
   const tokenRaw = beforeCursor.slice(tokenStart);
-  const query = tokenRaw.replace(/\s+/g, "").toUpperCase();
+  const query = tokenRaw.trim();
   return { query, tokenStart, cursor };
 }
 
@@ -165,18 +165,102 @@ function applyAutocompleteOption(index) {
   scheduleUpdate();
 }
 
-async function fetchAutocompleteOptions(query) {
-  if (autocompleteAbortController) autocompleteAbortController.abort();
-  autocompleteAbortController = new AbortController();
-  const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=8&newsCount=0`;
+function normalizeSearchText(value) {
+  return String(value || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function buildAutocompleteQueries(query) {
+  const trimmed = query.trim();
+  const upper = trimmed.toUpperCase();
+  const compact = upper.replace(/\s+/g, "");
+  const withSplitDigits = upper.replace(/([A-Z]+)(\d+)/g, "$1 $2");
+  const ampersandVariant = withSplitDigits.replace(/\bSNP\b/g, "S&P").replace(/\bSP\b/g, "S&P");
+  const alphaNumSpaced = upper.replace(/[^A-Z0-9]+/g, " ").trim();
+  const words = alphaNumSpaced ? alphaNumSpaced.split(/\s+/).filter(Boolean) : [];
+  const trailingNumber = words.length && /^\d+$/.test(words[words.length - 1]) ? words[words.length - 1] : "";
+  const baseWords = trailingNumber ? words.slice(0, -1) : words;
+  const acronym = baseWords.map((w) => w[0]).join("");
+  const acronymWithNumber = trailingNumber && acronym ? `${acronym}${trailingNumber}` : "";
+  const acronymSpaced = trailingNumber && acronym ? `${acronym} ${trailingNumber}` : "";
+  const wordsWithDashNumber = trailingNumber && baseWords.length ? `${baseWords.join(" ")}-${trailingNumber}` : "";
+  const joinedWordsWithNumber = trailingNumber && baseWords.length ? `${baseWords.join("")}${trailingNumber}` : "";
+
+  const queries = [
+    trimmed,
+    withSplitDigits,
+    ampersandVariant,
+    compact,
+    alphaNumSpaced,
+    wordsWithDashNumber,
+    joinedWordsWithNumber,
+    acronymWithNumber,
+    acronymSpaced
+  ];
+  return [...new Set(queries.filter(Boolean))].slice(0, 10);
+}
+
+async function fetchYahooQuotes(query) {
+  const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=16&newsCount=0`;
   const res = await fetch(url, { signal: autocompleteAbortController.signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const json = await res.json();
-  const quotes = Array.isArray(json?.quotes) ? json.quotes : [];
-  return quotes
-    .filter((q) => typeof q.symbol === "string" && q.symbol.trim())
+  return Array.isArray(json?.quotes) ? json.quotes : [];
+}
+
+function isOptionContractSymbol(symbol) {
+  // OCC option symbol pattern, e.g. RKLB260402C00072000
+  return /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(String(symbol || "").toUpperCase());
+}
+
+async function fetchAutocompleteOptions(query) {
+  if (autocompleteAbortController) autocompleteAbortController.abort();
+  autocompleteAbortController = new AbortController();
+  const normalizedQuery = query.trim().toUpperCase();
+  const normalizedCompactQuery = normalizeSearchText(query);
+  const queries = buildAutocompleteQueries(query);
+  const bySymbol = new Map();
+
+  for (const q of queries) {
+    const quotes = await fetchYahooQuotes(q);
+    quotes
+      .filter((item) => {
+        const symbol = typeof item.symbol === "string" ? item.symbol.trim() : "";
+        return Boolean(symbol);
+      })
+      .forEach((item) => {
+        const symbol = item.symbol.trim();
+        if (!bySymbol.has(symbol)) {
+          bySymbol.set(symbol, { symbol, name: item.shortname || item.longname || "" });
+        }
+      });
+    if (bySymbol.size >= 16) break;
+  }
+
+  const options = [...bySymbol.values()];
+
+  if (!normalizedQuery) return options.slice(0, 8);
+
+  const scored = options
+    .map((option) => {
+      const symbol = option.symbol.toUpperCase();
+      const name = option.name.toUpperCase();
+      const symbolCompact = normalizeSearchText(option.symbol);
+      const nameCompact = normalizeSearchText(option.name);
+      let score = 0;
+      if (symbol.startsWith(normalizedQuery)) score += 4;
+      else if (symbol.includes(normalizedQuery)) score += 2;
+      if (name.startsWith(normalizedQuery)) score += 3;
+      else if (name.includes(normalizedQuery)) score += 1;
+      if (normalizedCompactQuery && symbolCompact.includes(normalizedCompactQuery)) score += 2;
+      if (normalizedCompactQuery && nameCompact.includes(normalizedCompactQuery)) score += 3;
+      return { option, score };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score || a.option.symbol.localeCompare(b.option.symbol))
     .slice(0, 8)
-    .map((q) => ({ symbol: q.symbol.trim(), name: q.shortname || q.longname || "" }));
+    .map((entry) => entry.option);
+
+  return scored.length ? scored : options.slice(0, 8);
 }
 
 function scheduleAutocompleteUpdate() {

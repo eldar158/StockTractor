@@ -129,6 +129,7 @@ body {
 }
 
 .symbols-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .autocomplete-list {
   position: absolute;
   top: calc(100% + 0.25rem);
