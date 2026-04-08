@@ -25,6 +25,8 @@ const SYMBOLS_COOKIE_NAME = "stockSymbols";
 const SYMBOLS_COOKIE_DAYS = 365;
 const CHART_MODE_STORAGE_KEY = "stockChartMode";
 let activeChartMode = "candle";
+let resizeDebounceId = null;
+const CHART_ASPECT_RATIO = 11 / 28;
 
 function getThemeColor(name, fallback) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
@@ -390,7 +392,7 @@ function formatTime(ts, spanSeconds) {
 function getChartLayout(canvas) {
   const dpr = window.devicePixelRatio || 1;
   const width = canvas.clientWidth || 560;
-  const height = Math.round(width * 0.4);
+  const height = canvas.clientHeight || Math.round(width * CHART_ASPECT_RATIO);
   const padX = 8, padY = 12, axisLabelWidth = 52, xAxisHeight = 22;
   const innerW = width - padX * 2 - axisLabelWidth;
   const innerH = height - padY * 2 - xAxisHeight;
@@ -482,6 +484,15 @@ function setStatus(el, text, kind = "") {
   el.textContent = text;
 }
 
+function redrawAllCharts() {
+  cardState.forEach((state) => {
+    if (!state?.chartData?.candles?.length) return;
+    const canvas = state.cardEl.querySelector(".chart");
+    if (!canvas) return;
+    drawChart(canvas, state.chartData.candles, activeChartMode);
+  });
+}
+
 function setActiveRange(cardEl, rangeKey) {
   cardEl.querySelectorAll(".range-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.range === rangeKey));
 }
@@ -502,7 +513,7 @@ function setupChartHover(symbol, cardEl) {
     const rect = canvas.getBoundingClientRect();
     const x = event.clientX - rect.left;
     const width = canvas.clientWidth || 560;
-    const height = canvas.clientHeight || Math.round(width * 0.4);
+    const height = canvas.clientHeight || Math.round(width * CHART_ASPECT_RATIO);
     const padX = 8, padY = 12, axisLabelWidth = 52, xAxisHeight = 22;
     const innerW = width - padX * 2 - axisLabelWidth;
     const innerH = height - padY * 2 - xAxisHeight;
@@ -642,6 +653,10 @@ document.addEventListener("click", (event) => {
 });
 themeToggle.addEventListener("click", toggleTheme);
 chartModeToggle.addEventListener("click", toggleChartMode);
+window.addEventListener("resize", () => {
+  clearTimeout(resizeDebounceId);
+  resizeDebounceId = setTimeout(redrawAllCharts, 120);
+});
 
 (function init() {
   applyTheme(localStorage.getItem("stockTheme") === "dark" ? "dark" : "light");
