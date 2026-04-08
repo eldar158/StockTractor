@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: stocktracktor
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: ENABLE_DEBUG_ENDPOINT
+        value: "0"
+      - key: RATE_LIMIT_WINDOW_MS
+        value: "60000"
+      - key: RATE_LIMIT_MAX_REQUESTS
+        value: "120"

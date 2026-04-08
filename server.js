@@ -4,15 +4,21 @@ const path = require("path");
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const REQUEST_TIMEOUT_MS = 8000;
+const ENABLE_DEBUG_ENDPOINT = process.env.ENABLE_DEBUG_ENDPOINT === "1";
+const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60_000;
+const RATE_LIMIT_MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 120;
 
 const CHART_TTL_MS = {
   "1h": 60_000,
   default: 10 * 60_000
 };
 const SEARCH_TTL_MS = 30 * 60_000;
+const CACHE_CLEANUP_INTERVAL_MS = 60_000;
 
 const cache = new Map();
 const inFlight = new Map();
+const rateLimitStore = new Map();
+let lastCacheCleanupAt = 0;
 
 function cacheKey(prefix, params) {
   return `${prefix}:${JSON.stringify(params)}`;
@@ -44,42 +50,83 @@ function cleanExpiredCache() {
   return removed;
 }
 
-app.get("/api/debug/cache", (req, res) => {
-  const type = String(req.query.type || "all").toLowerCase();
+function maybeCleanExpiredCache() {
   const now = Date.now();
-  const entries = [];
-  for (const [key, payload] of cache.entries()) {
-    const prefix = key.split(":")[0];
-    if (type !== "all" && prefix !== type) continue;
-    let parsedParams = null;
-    try {
-      const jsonPart = key.slice(prefix.length + 1);
-      parsedParams = JSON.parse(jsonPart);
-    } catch {
-      parsedParams = null;
-    }
-    entries.push({
-      key,
-      type: prefix,
-      params: parsedParams,
-      expiresInMs: Math.max(0, payload.expiresAt - now),
-      isExpired: now > payload.expiresAt,
-      itemCount:
-        prefix === "search"
-          ? (Array.isArray(payload.value?.quotes) ? payload.value.quotes.length : 0)
-          : (Array.isArray(payload.value?.chart?.result?.[0]?.timestamp)
-              ? payload.value.chart.result[0].timestamp.length
-              : null)
-    });
+  if (now - lastCacheCleanupAt < CACHE_CLEANUP_INTERVAL_MS) return 0;
+  const removed = cleanExpiredCache();
+  lastCacheCleanupAt = now;
+  return removed;
+}
+
+function getClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    return forwarded.split(",")[0].trim();
   }
-  entries.sort((a, b) => a.expiresInMs - b.expiresInMs);
-  res.json({
-    nowIso: new Date(now).toISOString(),
-    totalEntries: entries.length,
-    filterType: type,
-    entries
+  return req.socket?.remoteAddress || "unknown";
+}
+
+function rateLimitApi(req, res, next) {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const record = rateLimitStore.get(ip);
+  if (!record || now >= record.resetAt) {
+    rateLimitStore.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    next();
+    return;
+  }
+  record.count += 1;
+  rateLimitStore.set(ip, record);
+  if (record.count > RATE_LIMIT_MAX_REQUESTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((record.resetAt - now) / 1000));
+    res.setHeader("Retry-After", String(retryAfterSec));
+    res.status(429).json({ error: "Rate limit exceeded. Please retry shortly." });
+    return;
+  }
+  next();
+}
+
+app.use("/api/search", rateLimitApi);
+app.use("/api/chart", rateLimitApi);
+
+if (ENABLE_DEBUG_ENDPOINT) {
+  app.get("/api/debug/cache", (req, res) => {
+    const type = String(req.query.type || "all").toLowerCase();
+    const now = Date.now();
+    const entries = [];
+    for (const [key, payload] of cache.entries()) {
+      const prefix = key.split(":")[0];
+      if (type !== "all" && prefix !== type) continue;
+      let parsedParams = null;
+      try {
+        const jsonPart = key.slice(prefix.length + 1);
+        parsedParams = JSON.parse(jsonPart);
+      } catch {
+        parsedParams = null;
+      }
+      entries.push({
+        key,
+        type: prefix,
+        params: parsedParams,
+        expiresInMs: Math.max(0, payload.expiresAt - now),
+        isExpired: now > payload.expiresAt,
+        itemCount:
+          prefix === "search"
+            ? (Array.isArray(payload.value?.quotes) ? payload.value.quotes.length : 0)
+            : (Array.isArray(payload.value?.chart?.result?.[0]?.timestamp)
+                ? payload.value.chart.result[0].timestamp.length
+                : null)
+      });
+    }
+    entries.sort((a, b) => a.expiresInMs - b.expiresInMs);
+    res.json({
+      nowIso: new Date(now).toISOString(),
+      totalEntries: entries.length,
+      filterType: type,
+      entries
+    });
   });
-});
+}
 
 async function fetchJson(url) {
   const controller = new AbortController();
@@ -112,6 +159,7 @@ function isOptionContractSymbol(symbol) {
 }
 
 app.get("/api/search", async (req, res) => {
+  maybeCleanExpiredCache();
   const query = String(req.query.q || "").trim();
   const limit = Math.min(32, Math.max(1, Number(req.query.limit) || 8));
   if (!query) {
@@ -208,11 +256,9 @@ app.get("/api/chart", async (req, res) => {
 
 app.use(express.static(path.resolve(__dirname)));
 
-// Cleanup once at startup, then every minute.
+// Cleanup once at startup; next cleanups are triggered by /api/search at most once per minute.
 cleanExpiredCache();
-setInterval(() => {
-  cleanExpiredCache();
-}, 60_000);
+lastCacheCleanupAt = Date.now();
 
 app.listen(PORT, () => {
   console.log(`stockTracktor running at http://localhost:${PORT}`);

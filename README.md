@@ -32,7 +32,7 @@ stockTracktor is a lightweight stock dashboard that lets you track multiple symb
 
 - `GET /api/search?q=<query>&limit=<n>`: autocomplete search results.
 - `GET /api/chart?symbol=<symbol>&range=<range>&interval=<interval>&rangeKey=<key>`: chart payload from Yahoo.
-- `GET /api/debug/cache?type=all|search|chart`: inspect in-memory cache entries.
+- `GET /api/debug/cache?type=all|search|chart`: inspect in-memory cache entries (available only when `ENABLE_DEBUG_ENDPOINT=1`).
 
 ## Autocomplete Behavior
 
@@ -44,4 +44,23 @@ stockTracktor is a lightweight stock dashboard that lets you track multiple symb
 - Symbols are normalized to uppercase.
 - If a symbol cannot be loaded, the card shows "cannot be found" state.
 - This version requires a backend server and is not GitHub Pages-only.
-- Expired cache is cleaned once at startup and every 1 minute.
+- Expired cache is cleaned once at startup, then on `/api/search` at most once per minute.
+- API routes have basic in-memory per-IP rate limiting.
+
+## Environment Variables
+
+- `PORT`: server port (default `3000`).
+- `ENABLE_DEBUG_ENDPOINT`: set to `1` to expose `/api/debug/cache` (default off).
+- `RATE_LIMIT_WINDOW_MS`: rate-limit window in milliseconds (default `60000`).
+- `RATE_LIMIT_MAX_REQUESTS`: max requests per IP per window for `/api/search` and `/api/chart` (default `120`).
+
+## Deploy on Render
+
+- A ready `render.yaml` is included for one-click Render setup.
+- It configures:
+  - `buildCommand: npm ci`
+  - `startCommand: npm start`
+  - `NODE_VERSION=20`
+  - `ENABLE_DEBUG_ENDPOINT=0`
+  - `RATE_LIMIT_WINDOW_MS=60000`
+  - `RATE_LIMIT_MAX_REQUESTS=120`
