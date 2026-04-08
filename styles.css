@@ -310,6 +310,10 @@ body {
   transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
+.github-link {
+  display: none;
+}
+
 .support-link:hover {
   color: var(--accent);
   border-color: var(--accent);
