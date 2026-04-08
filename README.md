@@ -1,4 +1,4 @@
-# ![stockTracktor](./stockTracktor_logo.png)
+# ![stockTracktor](./stockTractor_logo.png)
 
 stockTracktor is a lightweight stock dashboard that lets you track multiple symbols at once, view quick price movement, and switch chart ranges from a single page.
 
